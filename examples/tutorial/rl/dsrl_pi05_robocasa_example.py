@@ -582,6 +582,7 @@ def make_robocasa_eval_fn(
     start_rejection: dict | None = None,
     make_raw_env=None,
     video_fps: int | None = None,
+    video_label_prefix: str = "",
 ):
     """Roll out the noise actor greedily in each eval cell; report per-cell + aggregate.
 
@@ -710,7 +711,7 @@ def make_robocasa_eval_fn(
                 group[0] += successes
                 group[1] += num_episodes
             if frames:
-                labeled_frames.append((cell["label"], frames))
+                labeled_frames.append((video_label_prefix + cell["label"], frames))
 
         noise_actor.train()
 
@@ -985,6 +986,107 @@ def _run_eval_only(args, eval_fn, dsrl_cfg: DSRLConfig, device: torch.device, en
     env.close()
 
 
+# ── Cross-task eval (continual learning) ─────────────────────────────────────────────
+
+
+def _parse_extra_eval_tasks(spec: str) -> dict[str, str]:
+    """``'task=path,task=name'`` -> ``{task: pretrained_model dir}``."""
+    tasks: dict[str, str] = {}
+    for item in (x.strip() for x in spec.split(",")):
+        if not item:
+            continue
+        task, sep, path = item.partition("=")
+        if not sep or not task or not path:
+            raise ValueError(f"--extra_eval_tasks entry {item!r} is not task=checkpoint")
+        if not os.path.isabs(path) and not os.path.exists(path):
+            path = os.path.join(os.environ.get("DEXROBOT_DATA", ""), "checkpoints", path)
+        if not os.path.exists(os.path.join(path, "config.json")):
+            raise FileNotFoundError(f"--extra_eval_tasks {task}: no checkpoint at {path}")
+        tasks[task] = path
+    return tasks
+
+
+def _with_extra_task_evals(
+    eval_fn,
+    args,
+    extra_eval_tasks: dict[str, str],
+    device,
+    prepare_obs_fn,
+    reward_fn,
+    macro_reward_fn,
+    noise_dim,
+):
+    """Wrap ``eval_fn`` so each eval also scores the actor on every task in ``extra_eval_tasks``.
+
+    Each task gets its own frozen SFT policy, processors and env, built once here and kept on the
+    device: the noise actor's input (ego image + 23-d state) and output (pi05 noise) mean the same
+    across these single-arm DexJoCo tasks, so it can steer any of their policies. Cells, episodes
+    and seeds match the training task's eval.
+    """
+    from lerobot.policies.factory import make_pre_post_processors
+
+    eval_seeds = tuple(int(s) for s in args.eval_seeds.split(",") if s.strip() != "")
+    extra_fns = {}
+    for task, path in extra_eval_tasks.items():
+        policy = load_frozen_policy(path)
+        policy.eval()
+        policy.to(device)
+        pre, post = make_pre_post_processors(
+            policy_cfg=policy.config,
+            pretrained_path=path,
+            preprocessor_overrides={"device_processor": {"device": str(device)}},
+        )
+        if args.noise_chunk_size * policy.config.max_action_dim != noise_dim:
+            raise ValueError(
+                f"{task}: {path} takes a different noise size than the training policy ({noise_dim})"
+            )
+        ego = policy.config.input_features["observation.images.ego"]
+        n_steps = args.exec_action_steps if args.exec_action_steps > 0 else policy.config.n_action_steps
+        embodiment_id = args.embodiment_id if args.embodiment_id >= 0 else policy.config.default_embodiment_id
+        extra_fns[task] = make_robocasa_eval_fn(
+            env_cfg=None,
+            make_frozen_obs_for_env=lambda e, pre=pre, eid=embodiment_id: make_prepare_frozen_obs_fn(
+                e, pre, device, eid, args.prompt
+            ),
+            prepare_obs_fn=prepare_obs_fn,
+            generate_action_chunk_fn=make_generate_action_chunk_fn(
+                policy,
+                post,
+                args.noise_chunk_size,
+                policy.config.chunk_size,
+                policy.config.max_action_dim,
+                n_steps,
+                device,
+            ),
+            reward_fn=reward_fn,
+            macro_reward_fn=macro_reward_fn,
+            device=device,
+            noise_dim=noise_dim,
+            n_obs_steps=1,
+            num_episodes=args.eval_episodes,
+            eval_seeds=eval_seeds,
+            num_videos=1 if args.eval_videos > 0 else 0,
+            video_camera=args.video_camera,
+            video_dir=Path(args.output_dir) / "eval_videos" / task,
+            make_raw_env=make_dexjoco_raw_env_fn(task, tuple(ego.shape[-2:]), args.reset_range_scale),
+            video_fps=args.fps,
+            video_label_prefix=f"{task}_",
+        )
+        print(f"Extra eval task {task}: frozen policy {path}")
+
+    def eval_all(noise_actor, step: int) -> dict[str, float]:
+        metrics = eval_fn(noise_actor, step)
+        combined = dict(metrics)
+        combined.update({f"{args.task}/{k}": v for k, v in metrics.items()})
+        for task, fn in extra_fns.items():
+            combined.update({f"{task}/{k}": v for k, v in fn(noise_actor, step).items()})
+        tasks = [args.task, *extra_fns]
+        combined["all_tasks/success_rate"] = float(np.mean([combined[f"{t}/success_rate"] for t in tasks]))
+        return combined
+
+    return eval_all
+
+
 # ── Main ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -1011,6 +1113,15 @@ def main():
         help="DexJoCo only: widen the table-height and object-position reset ranges by this factor.",
     )
     parser.add_argument("--task", type=str, default="CoffeePressButton", help="RoboCasa or DexJoCo task name")
+    parser.add_argument(
+        "--extra_eval_tasks",
+        type=str,
+        default="",
+        help="DexJoCo only: also evaluate the noise actor on other tasks at every eval, each with its own "
+        "frozen SFT policy, e.g. 'water_plant=/path/pretrained_model,pick_bucket=<name>'. A name that is "
+        "not a path resolves under $DEXROBOT_DATA/checkpoints. Metrics are logged as <task>/<metric>; "
+        "the training task's own metrics are also copied under <task>/.",
+    )
     parser.add_argument(
         "--robot",
         type=str,
@@ -1290,6 +1401,11 @@ def main():
                 setattr(args, name, value)
     elif args.reset_range_scale != 1.0:
         raise ValueError("--reset_range_scale is DexJoCo only")
+    extra_eval_tasks = _parse_extra_eval_tasks(args.extra_eval_tasks)
+    if extra_eval_tasks and not dexjoco:
+        raise ValueError("--extra_eval_tasks is DexJoCo only")
+    if args.task in extra_eval_tasks:
+        raise ValueError(f"--extra_eval_tasks repeats the training task {args.task}")
 
     collect_scene_seeds = (
         [int(x) for x in args.collect_scene_seeds.split(",") if x.strip()]
@@ -1538,6 +1654,11 @@ def main():
             start_rejection=start_rejection,
             make_raw_env=make_raw_env,
             video_fps=args.fps,
+        )
+
+    if eval_fn is not None and extra_eval_tasks:
+        eval_fn = _with_extra_task_evals(
+            eval_fn, args, extra_eval_tasks, device, prepare_obs_fn, reward_fn, macro_reward_fn, noise_dim
         )
 
     dsrl_cfg = DSRLConfig(
