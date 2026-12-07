@@ -116,7 +116,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import robosuite
+import numpy as np
 import torch
 
 from lerobot.configs import FeatureType, PolicyFeature
@@ -125,7 +125,7 @@ from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import NormalizationMode
 from lerobot.transforms import ImageTransformConfig, ImageTransformsConfig
 from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
-from lerobot.envs.configs import RoboCasaEnv
+from lerobot.envs.configs import EnvConfig, RoboCasaEnv
 from lerobot.optim import (
     CosineDecayWithWarmupSchedulerConfig,
     NamedAdamWConfig,
@@ -172,6 +172,11 @@ def _default_lamp_placement_bank() -> str:
 
 
 LAMP_PLACEMENT_BANK = _default_lamp_placement_bank()
+
+
+DEXJOCO_DATASETS_ROOT = Path(
+    os.environ.get("LEROBOT_DEXJOCO_DATASETS", "/network/scratch/a/artur.kuramshin/dexjoco/datasets")
+)
 
 # The two lamp placements in-loop eval runs, one per eval sub-env, both in kitchen seed 1 (L4S8):
 #   s1_reference -- the scene's own placement, i.e. what every fixed-placement lightbulb run so
@@ -288,7 +293,6 @@ RANDOM_EXTERNAL_IMAGE_KEYS = [
     "observation.images.robot0_agentview_right",
 ]
 
-_ROBOSUITE_CONTROLLER_DIR = Path(robosuite.__file__).parent / "controllers/config/robots"
 # Arm joints per robot, used to check the eval action space against the dataset.
 _ARM_JOINTS = {"PandaDexLeapRHOmron": 7, "XArm6DexLeapRHOmron": 6}
 LEAP_HAND_DIMS = 16
@@ -298,7 +302,9 @@ def resolve_controller(filename: str | None) -> str | None:
     """Absolute path to a robosuite composite-controller config, or None for the robot default."""
     if filename is None:
         return None
-    path = _ROBOSUITE_CONTROLLER_DIR / filename
+    import robosuite
+
+    path = Path(robosuite.__file__).parent / "controllers/config/robots" / filename
     if not path.exists():
         raise FileNotFoundError(f"Controller config not found: {path}")
     return str(path)
@@ -311,7 +317,12 @@ class TaskSpec:
     name: str
     dataset: str
     robot: str
-    robocasa_task: str
+    robocasa_task: str | None = None
+    dexjoco_task: str | None = None
+    dataset_root: str | None = None
+    wrist_image_key: str = WRIST_IMAGE_KEY
+    external_image_key: str = EXTERNAL_IMAGE_KEY
+    random_external_image_keys: tuple[str, ...] = tuple(RANDOM_EXTERNAL_IMAGE_KEYS)
     # Composite-controller config for EVAL. A property of how the DATASET was collected,
     # not of the robot, so it is stated per task rather than derived from the robot.
     # None = robosuite's default for the robot (OSC_POSE, delta end-effector).
@@ -329,9 +340,31 @@ class TaskSpec:
     eval_placement_bank: str | None = None
     eval_placement_ids: tuple[str, ...] | None = None
 
+    def __post_init__(self) -> None:
+        if (self.robocasa_task is None) == (self.dexjoco_task is None):
+            raise ValueError(f"Task '{self.name}' must set exactly one of robocasa_task / dexjoco_task.")
+
     @property
     def eval_batch_size(self) -> int:
         return len(self.eval_scene_seeds) if self.eval_scene_seeds else DEFAULT_EVAL_BATCH_SIZE
+
+
+def _dexjoco_task(task: str) -> TaskSpec:
+    return TaskSpec(
+        name=task,
+        dataset=f"dexjoco/{task}_rand_obj",
+        robot="PandaAllegro",
+        dexjoco_task=task,
+        # rand_obj (object placement + table height) matches the eval env with randomize=False.
+        dataset_root=str(DEXJOCO_DATASETS_ROOT / "rand_obj" / task),
+        wrist_image_key="observation.images.wrist",
+        external_image_key="observation.images.ego",
+        random_external_image_keys=(
+            "observation.images.ego",
+            "observation.images.ego_left",
+            "observation.images.ego_right",
+        ),
+    )
 
 
 TASKS: dict[str, TaskSpec] = {
@@ -364,6 +397,9 @@ TASKS: dict[str, TaskSpec] = {
         eval_placement_bank=LAMP_PLACEMENT_BANK,
         eval_placement_ids=LAMP_EVAL_PLACEMENT_IDS,
     ),
+    "water_plant": _dexjoco_task("water_plant"),
+    "pick_bucket": _dexjoco_task("pick_bucket"),
+    "hammer_nail": _dexjoco_task("hammer_nail"),
 }
 
 # ----------------------------------------------------------------------------
@@ -640,28 +676,22 @@ def make_visual_feature(metadata: LeRobotDatasetMetadata, key: str) -> PolicyFea
     return PolicyFeature(type=FeatureType.VISUAL, shape=chw_shape)
 
 
-def make_config(
-    experiment: str,
-    task: str,
-    lr_scale: float,
-    seed: int,
-    eval_freq: int = EVAL_FREQ,
-    steps: int = TOTAL_STEPS,
-    save_freq: int = SAVE_FREQ,
-    color_jitter: dict[str, float] | None = None,
-    state_dropout_p: float = STATE_DROPOUT_P,
-) -> TrainPipelineConfig:
-    spec = EXPERIMENTS[experiment]
-    task_spec = TASKS[task]
-    if color_jitter is None:
-        color_jitter = COLOR_JITTER
-    metadata = LeRobotDatasetMetadata(task_spec.dataset)
-    action_dim = metadata.features["action"]["shape"][0]
-    state_dim = metadata.features["observation.state"]["shape"][0]
+def make_eval_env(task_spec: TaskSpec, metadata: LeRobotDatasetMetadata) -> EnvConfig:
+    if task_spec.dexjoco_task is not None:
+        from dexjoco.configs import DexJoCoEnvConfig
+
+        height, width, _ = metadata.features[task_spec.external_image_key]["shape"]
+        return DexJoCoEnvConfig(
+            task=task_spec.dexjoco_task,
+            fps=metadata.fps,
+            render_height=height,
+            render_width=width,
+        )
 
     # The eval controller is only correct if it consumes exactly the action vector the
     # dataset stores. Training never notices a mismatch -- it only reads dataset actions --
     # so a wrong controller shows up solely as every rollout failing.
+    action_dim = metadata.features["action"]["shape"][0]
     expected_action_dim = task_spec.arm_action_dim + LEAP_HAND_DIMS
     if expected_action_dim != action_dim:
         raise ValueError(
@@ -672,7 +702,7 @@ def make_config(
             f"JOINT_POSITION config needs that many arm dims, OSC_POSE needs 6.)"
         )
 
-    env = RoboCasaEnv(
+    return RoboCasaEnv(
         task=task_spec.robocasa_task,
         robot=task_spec.robot,
         # Absolute-joint-target policies must be evaluated with the joint-position
@@ -689,6 +719,39 @@ def make_config(
         placement_ids=list(task_spec.eval_placement_ids) if task_spec.eval_placement_ids else None,
     )
 
+
+def holdout_episodes(num_episodes: int, frac: float) -> list[int]:
+    """Episodes kept out of training, fixed per dataset size so every seed and arm shares them."""
+    n = round(frac * num_episodes)
+    return sorted(np.random.default_rng(0).choice(num_episodes, n, replace=False).tolist())
+
+
+def make_config(
+    experiment: str,
+    task: str,
+    lr_scale: float,
+    seed: int,
+    eval_freq: int = EVAL_FREQ,
+    steps: int = TOTAL_STEPS,
+    save_freq: int = SAVE_FREQ,
+    color_jitter: dict[str, float] | None = None,
+    state_dropout_p: float = STATE_DROPOUT_P,
+    holdout_frac: float = 0.0,
+) -> TrainPipelineConfig:
+    spec = EXPERIMENTS[experiment]
+    task_spec = TASKS[task]
+    if color_jitter is None:
+        color_jitter = COLOR_JITTER
+    metadata = LeRobotDatasetMetadata(task_spec.dataset, root=task_spec.dataset_root)
+    state_dim = metadata.features["observation.state"]["shape"][0]
+    action_dim = metadata.features["action"]["shape"][0]
+    env = make_eval_env(task_spec, metadata)
+    heldout = holdout_episodes(metadata.total_episodes, holdout_frac)
+    train_episodes = None
+    if heldout:
+        train_episodes = sorted(set(range(metadata.total_episodes)) - set(heldout))
+        print(f"holding out {len(heldout)}/{metadata.total_episodes} episodes: {heldout}")
+
     # Scale LRs for the per-arm mini-sweep.
     peak_lr = _scaled(spec.peak_lr, lr_scale)
     decay_lr = _scaled(spec.decay_lr, lr_scale)
@@ -704,11 +767,14 @@ def make_config(
             # MultiLeRobotDataset (extra dataset_index plumbing, common-key
             # intersection) for no benefit here.
             repo_id=task_spec.dataset,
+            root=task_spec.dataset_root,
+            episodes=train_episodes,
             video_backend="pyav",
             image_transforms=make_image_transforms(color_jitter),
         ),
         env=env,
-        job_name=f"sft_arms_{task_spec.name}_{spec.name}_lrx{lr_scale:g}_seed{seed}",
+        job_name=f"sft_arms_{task_spec.name}_{spec.name}_lrx{lr_scale:g}_seed{seed}"
+        + (f"_holdout{len(heldout)}" if heldout else ""),
         resume=False,
         seed=seed,
         policy=PI05Config(
@@ -731,11 +797,11 @@ def make_config(
             max_action_dim=max(32, action_dim),
             input_features={
                 "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(state_dim,)),
-                WRIST_IMAGE_KEY: make_visual_feature(metadata, WRIST_IMAGE_KEY),
-                EXTERNAL_IMAGE_KEY: make_visual_feature(metadata, EXTERNAL_IMAGE_KEY),
+                task_spec.wrist_image_key: make_visual_feature(metadata, task_spec.wrist_image_key),
+                task_spec.external_image_key: make_visual_feature(metadata, task_spec.external_image_key),
             },
-            random_external_camera_keys=RANDOM_EXTERNAL_IMAGE_KEYS,
-            random_external_camera_output_key=EXTERNAL_IMAGE_KEY,
+            random_external_camera_keys=list(task_spec.random_external_image_keys),
+            random_external_camera_output_key=task_spec.external_image_key,
             random_external_camera_p=0.5,
             force_current_processor_config=True,
             # Unchanged pi05 architecture: category-specific path OFF for the
@@ -1019,9 +1085,21 @@ def parse_args() -> argparse.Namespace:
         "Keep it identical across arms -- it is a declared fairness invariant.",
     )
     parser.add_argument(
+        "--holdout-frac",
+        type=float,
+        default=0.0,
+        help="Keep this fraction of episodes out of training (fixed split, see holdout_episodes).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Build policy + optimizer and assert this arm's trainable set, then exit.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Run directory for a new run, in place of a timestamped one under the output root.",
     )
     parser.add_argument(
         "--resume-from",
@@ -1077,7 +1155,10 @@ if __name__ == "__main__":
         save_freq=args.save_freq,
         color_jitter=args.color_jitter,
         state_dropout_p=args.state_dropout_p,
+        holdout_frac=args.holdout_frac,
     )
+    if args.output_dir:
+        cfg.output_dir = args.output_dir
     if args.smoke_test:
         cfg = apply_smoke_test_overrides(cfg)
     if args.resume_from:
