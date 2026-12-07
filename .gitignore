@@ -190,3 +190,7 @@ results*/**/*.lock
 /logs
 /.link_data.lock
 /.fixtures_from_dexrobot_data
+
+# DexJoCo DSRL venv (scripts/cluv/dexjoco_venv.sh)
+.venv-dexjoco/
+.dexjoco_venv.lock

@@ -160,6 +160,75 @@ def _wrap_start_rejection(env: gym.Env, start_rejection: dict | None) -> gym.Env
     return StartPoseRejectionWrapper(env, **start_rejection)
 
 
+# ── DexJoCo (Panda + Allegro, MuJoCo 3.4) ───────────────────────────────────────────
+# The DexJoCo SFT checkpoints (sft-dexjoco branch) see one external view and the wrist view.
+# Tasks with side cameras (pick_bucket, hammer_nail) also emit ego_left/ego_right, which pi05's
+# random-external-camera step would swap in for ego at random on every call; dropping them makes
+# that step a no-op, as RoboCasa's single external camera does.
+DEXJOCO_CAMERAS = ("ego", "wrist")
+DEXJOCO_DEFAULTS = {
+    "noise_actor_cameras": "observation.images.ego",
+    "video_camera": "ego",
+    # Control runs at 50 Hz, the datasets and videos at 30 fps (dexjoco README).
+    "fps": 30,
+}
+
+
+class _DexJoCoCameraFilter(gym.ObservationWrapper):
+    """Keep only ``cameras`` under ``obs["pixels"]`` (and in the observation space)."""
+
+    def __init__(self, env: gym.Env, cameras: tuple[str, ...]):
+        super().__init__(env)
+        self.cameras = cameras
+        spaces = dict(env.observation_space.spaces)
+        if "pixels" in spaces:
+            missing = [c for c in cameras if c not in spaces["pixels"].spaces]
+            if missing:
+                raise KeyError(
+                    f"DexJoCo env has no camera(s) {missing}; it has {list(spaces['pixels'].spaces)}"
+                )
+            spaces["pixels"] = gym.spaces.Dict({c: spaces["pixels"].spaces[c] for c in cameras})
+        self.observation_space = gym.spaces.Dict(spaces)
+
+    def observation(self, observation: dict) -> dict:
+        if "pixels" in observation:
+            observation = dict(observation)
+            observation["pixels"] = {c: observation["pixels"][c] for c in self.cameras}
+        return observation
+
+
+def make_dexjoco_raw_env_fn(task: str, render_hw: tuple[int, int], reset_range_scale: float = 1.0):
+    """``seed -> gym.Env`` for one DexJoCo task, as the SFT in-loop eval builds it.
+
+    ``seed`` seeds the env's reset RNG once at construction; later ``reset()`` calls (no seed)
+    continue that stream, so a seed fixes the whole sequence of object placements an env deals.
+    ``reset_range_scale`` widens the table-height and object-position ranges about their centres
+    (1.0 = the dataset's ranges).
+    """
+    from dexjoco.envhub import TASK_IDS, TASKS
+
+    if task not in TASK_IDS:
+        raise ValueError(f"Unknown DexJoCo task {task!r}; known: {sorted(TASK_IDS)}")
+    if task.startswith("bimanual_"):
+        raise ValueError("Bimanual DexJoCo tasks (44-d actions, two wrists) are not wired up for DSRL yet.")
+    constructor = TASKS[TASK_IDS[task]]
+    height, width = render_hw
+
+    def make(seed: int) -> gym.Env:
+        env = constructor(
+            render_mode="rgb_array",
+            randomize=False,
+            randomize_dynamics=False,
+            render_width=width,
+            render_height=height,
+            seed=seed,
+        )
+        env.reset_range_scale = reset_range_scale
+        return _DexJoCoCameraFilter(env, DEXJOCO_CAMERAS)
+
+    return make
+
+
 def _register_literal_draccus_decoder() -> None:
     """Teach draccus to decode ``typing.Literal`` fields (passthrough; the dataclass's own
     ``__post_init__`` validates the value).
@@ -511,8 +580,13 @@ def make_robocasa_eval_fn(
     placement_bank: dict | None = None,
     placement_cells: list[dict] | None = None,
     start_rejection: dict | None = None,
+    make_raw_env=None,
+    video_fps: int | None = None,
 ):
     """Roll out the noise actor greedily in each eval cell; report per-cell + aggregate.
+
+    ``make_raw_env`` (``seed -> gym.Env``) replaces the RoboCasa construction, e.g. for DexJoCo;
+    there a cell is one env seed, and its episodes are that seed's first ``num_episodes`` resets.
 
     A cell is one start condition and runs ``num_episodes`` episodes. With ``eval_scenes=[None]``
     each seed in ``eval_seeds`` is a different kitchen (the historical behaviour); with explicit
@@ -524,7 +598,7 @@ def make_robocasa_eval_fn(
     arm-joint reset noise (0.02 rad) -- the number of cells is the effective sample size.
     """
     video_dir = Path(video_dir) if video_dir is not None else Path("outputs/dsrl_pi05_robocasa/eval_videos")
-    video_fps = env_cfg.fps
+    video_fps = video_fps or env_cfg.fps
     eval_seeds = tuple(eval_seeds)
     eval_scenes = list(eval_scenes) if eval_scenes else [None]
 
@@ -538,10 +612,13 @@ def make_robocasa_eval_fn(
         scene: tuple[int, int] | None = None,
         entry: dict | None = None,
     ):
-        ep_meta = None if scene is None else {"layout_ids": [scene[0]], "style_ids": [scene[1]]}
-        raw_env = _wrap_start_rejection(
-            _make_single_robocasa_env(env_cfg, seed=seed, ep_meta=ep_meta), start_rejection
-        )
+        if make_raw_env is not None:
+            raw_env = make_raw_env(seed)
+        else:
+            ep_meta = None if scene is None else {"layout_ids": [scene[0]], "style_ids": [scene[1]]}
+            raw_env = _wrap_start_rejection(
+                _make_single_robocasa_env(env_cfg, seed=seed, ep_meta=ep_meta), start_rejection
+            )
         if entry is not None:
             from lerobot.envs.robocasa_placement_bank import PlacementBankWrapper
 
@@ -724,6 +801,7 @@ def _run_steerability_eval(
     n_action_steps: int,
     starts: list[tuple[int, str]],
     start_rejection: dict | None = None,
+    make_raw_env=None,
 ) -> None:
     """Best-of-K steerability of a frozen policy: random-noise rollouts, no actor, no training.
 
@@ -740,10 +818,14 @@ def _run_steerability_eval(
     group_of = dict(starts)
     per_start = args.steer_parallel_per_start
     quota = args.steer_rollouts_per_start
+    # With make_raw_env (DexJoCo) the parallel envs of one start share its seed, so they deal the
+    # same placement sequence: per_start of them in lockstep would repeat rollouts. Offset each.
     factories = [
-        lambda s=s: _wrap_start_rejection(_make_single_robocasa_env(env_cfg, seed=s), start_rejection)
+        (lambda s=s, j=j: make_raw_env(s * 1000 + j))
+        if make_raw_env is not None
+        else (lambda s=s: _wrap_start_rejection(_make_single_robocasa_env(env_cfg, seed=s), start_rejection))
         for s in seeds
-        for _ in range(per_start)
+        for j in range(per_start)
     ]
     vec = gym.vector.SyncVectorEnv(factories)
     num_envs = len(factories)
@@ -915,7 +997,20 @@ def main():
     parser.add_argument(
         "--policy_path", type=str, required=True, help="Path to the RoboCasa-finetuned pi05 checkpoint"
     )
-    parser.add_argument("--task", type=str, default="CoffeePressButton", help="RoboCasa task name")
+    parser.add_argument(
+        "--env_type",
+        choices=("robocasa", "dexjoco"),
+        default="robocasa",
+        help="robocasa (default) or dexjoco. DexJoCo needs the dexjoco package and mujoco 3.4 "
+        "(the dexjoco venv), and uses --task water_plant | pick_bucket | hammer_nail | ...",
+    )
+    parser.add_argument(
+        "--reset_range_scale",
+        type=float,
+        default=1.0,
+        help="DexJoCo only: widen the table-height and object-position reset ranges by this factor.",
+    )
+    parser.add_argument("--task", type=str, default="CoffeePressButton", help="RoboCasa or DexJoCo task name")
     parser.add_argument(
         "--robot",
         type=str,
@@ -1177,6 +1272,24 @@ def main():
         raise ValueError("--eval_only requires --noise_actor_path")
     if args.dsrl_num_layers < 1:
         raise ValueError("--dsrl_num_layers must be >= 1")
+    dexjoco = args.env_type == "dexjoco"
+    if dexjoco:
+        robocasa_only = {
+            "--placement_bank": args.placement_bank,
+            "--kitchen_bank": args.kitchen_bank,
+            "--eval_scenes": args.eval_scenes,
+            "--reject_start_rot_deg": args.reject_start_rot_deg > 0,
+            "--controller": args.controller,
+        }
+        bad = [flag for flag, value in robocasa_only.items() if value]
+        if bad:
+            raise ValueError(f"{', '.join(bad)}: RoboCasa only, not with --env_type dexjoco")
+        # Swap in DexJoCo defaults for flags left at their RoboCasa defaults.
+        for name, value in DEXJOCO_DEFAULTS.items():
+            if getattr(args, name) == parser.get_default(name):
+                setattr(args, name, value)
+    elif args.reset_range_scale != 1.0:
+        raise ValueError("--reset_range_scale is DexJoCo only")
 
     collect_scene_seeds = (
         [int(x) for x in args.collect_scene_seeds.split(",") if x.strip()]
@@ -1227,6 +1340,24 @@ def main():
     )
 
     # ── Environment ──────────────────────────────────────────────────────
+    make_raw_env = None
+    if dexjoco:
+        # Render at the resolution the checkpoint was trained on (the dataset's).
+        ego = frozen_policy.config.input_features.get("observation.images.ego")
+        if ego is None:
+            raise ValueError(
+                f"{args.policy_path} has no observation.images.ego input; is it a DexJoCo checkpoint? "
+                f"Inputs: {sorted(frozen_policy.config.input_features)}"
+            )
+        render_hw = tuple(ego.shape[-2:])
+        make_raw_env = make_dexjoco_raw_env_fn(args.task, render_hw, args.reset_range_scale)
+        # Collection sub-env i deals its own placement stream, distinct per run seed and from the
+        # eval cells (which use the small --eval_seeds).
+        collect_scene_seeds = [10_000 * (args.seed + 1) + i for i in range(args.collect_envs)]
+        print(
+            f"DexJoCo {args.task}: render {render_hw[0]}x{render_hw[1]}, cameras {DEXJOCO_CAMERAS}, "
+            f"reset_range_scale {args.reset_range_scale}, collect env seeds {collect_scene_seeds}"
+        )
     env_cfg = RoboCasaEnv(
         task=args.task,
         robot=args.robot,
@@ -1272,6 +1403,8 @@ def main():
     env = (
         None
         if args.steer_eval
+        else gym.vector.SyncVectorEnv([lambda s=s: make_raw_env(s) for s in collect_scene_seeds])
+        if dexjoco
         else _make_collect_env(
             env_cfg,
             args.collect_envs,
@@ -1340,6 +1473,7 @@ def main():
                 else [(int(x), "fixed") for x in args.eval_seeds.split(",") if x.strip()]
             ),
             start_rejection=start_rejection,
+            make_raw_env=make_raw_env,
         )
         return
     macro_reward_fn = MACRO_REWARD_FNS.get(args.reward_mode)
@@ -1402,6 +1536,8 @@ def main():
             placement_bank=placement_bank,
             placement_cells=placement_cells,
             start_rejection=start_rejection,
+            make_raw_env=make_raw_env,
+            video_fps=args.fps,
         )
 
     dsrl_cfg = DSRLConfig(

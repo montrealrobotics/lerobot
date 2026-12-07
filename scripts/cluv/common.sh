@@ -24,8 +24,10 @@ export DEXROBOT_DATA=${DEXROBOT_DATA:-$SCRATCH/dexrobot_data}
 
 # The venv `cluv sync` built with `uv sync`. Activated directly rather than through `uv run`, so
 # python is a direct child of the batch script and the SIGTERM trap in dsrl.sh reaches it.
+# DSRL_VENV=.venv-dexjoco selects the DexJoCo venv (scripts/cluv/dexjoco_venv.sh), set by dsrl.sh
+# for DexJoCo tasks.
 # shellcheck disable=SC1091
-source .venv/bin/activate
+source "${DSRL_VENV:-.venv}/bin/activate"
 
 bash scripts/cluv/link_data.sh
 
@@ -86,7 +88,7 @@ preflight () {
 import os, sys
 fail = []
 import numpy
-if numpy.__version__ != "2.2.5":
+if numpy.__version__ != "2.2.5" and "dexjoco" not in sys.prefix:
     fail.append(f"numpy is {numpy.__version__}, RoboCasa asserts 2.2.5")
 if os.environ.get("WANDB_MODE", "online") != "offline":
     import netrc

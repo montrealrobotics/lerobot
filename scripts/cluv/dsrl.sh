@@ -5,6 +5,8 @@
 #
 #   cluv submit fir scripts/cluv/dsrl.sh --gpus=h100:1 --job-name=dsrl_fp32_1k_lamp_s0 \
 #       -- lamp fp32_expert_only_lamp_001000 0
+#   cluv submit mila scripts/cluv/dsrl.sh --gres=gpu:l40s:1 --partition=long \
+#       --job-name=dsrl_water_plant_fullft_20k_s0 -- water_plant /abs/path/pretrained_model 0
 #
 # <policy> is a pretrained_model directory: an absolute path on the cluster, or a name under
 # $DEXROBOT_DATA/checkpoints/ (pushed from Mila with the rest of the data). Arguments after the
@@ -22,10 +24,25 @@
 # A 500k-step run is ~10 h of training plus ~3.6 h of eval. A job that hits the wall clock writes
 # resume_state.pt and requeues (see the end of this script).
 
-TASK=${1:?usage: dsrl.sh <lamp|coffee|coffee_lat> <policy> <seed> [extra args...]}
-POLICY=${2:?usage: dsrl.sh <lamp|coffee|coffee_lat> <policy> <seed> [extra args...]}
-SEED=${3:?usage: dsrl.sh <lamp|coffee|coffee_lat> <policy> <seed> [extra args...]}
+USAGE="usage: dsrl.sh <lamp|coffee|coffee_lat|water_plant|pick_bucket|hammer_nail> <policy> <seed> [extra args...]"
+TASK=${1:?$USAGE}
+POLICY=${2:?$USAGE}
+SEED=${3:?$USAGE}
 shift 3
+
+# DexJoCo tasks need mujoco 3.4 and run in their own venv (scripts/cluv/dexjoco_venv.sh). It is
+# built here when missing or stale, which needs internet: fine on Mila's compute nodes; on DRAC,
+# build it on a login node first (`cluv run <cluster> bash scripts/cluv/dexjoco_venv.sh`).
+case "$TASK" in
+    water_plant|pick_bucket|hammer_nail)
+        export DSRL_VENV=.venv-dexjoco
+        if [ "${UV_OFFLINE:-0}" = 1 ]; then
+            [ -f .venv-dexjoco/.built ] || { echo "no .venv-dexjoco: run scripts/cluv/dexjoco_venv.sh on a login node" >&2; exit 2; }
+        else
+            bash scripts/cluv/dexjoco_venv.sh
+        fi
+        ;;
+esac
 
 source scripts/cluv/common.sh
 

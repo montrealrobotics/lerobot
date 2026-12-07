@@ -594,10 +594,12 @@ project_dir = "$SCRATCH/repos/dexrobot"
 
 [tool.cluv.clusters.nibi]
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
-sbatch_args = { account = "rrg-gberseth" }
+# rrg-gberseth is rejected here ("not a member", 2026-11-30).
+sbatch_args = { account = "def-gberseth" }
 
 [tool.cluv.clusters.narval]
-sbatch_args = { account = "rrg-gberseth" }
+# rrg-gberseth is rejected here ("not a member", 2026-11-30).
+sbatch_args = { account = "def-gberseth" }
 
 [tool.cluv.clusters.trillium]
 sbatch_args = { account = "rrg-gberseth" }

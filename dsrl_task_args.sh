@@ -13,8 +13,16 @@
 # default is a coffee string, wrong for both tasks).
 # Resolved from whichever robosuite the venv imports, so the same file works on every
 # cluster (the checkout lives at a different path on each). Needs the venv active.
-ROBOSUITE_CONTROLLERS=$(python -c 'import os, robosuite; print(os.path.join(os.path.dirname(robosuite.__file__), "controllers/config/robots"))' 2>/dev/null)
-[ -d "$ROBOSUITE_CONTROLLERS" ] || { echo "cannot resolve robosuite controller configs (venv active?)" >&2; exit 2; }
+# DexJoCo tasks (water_plant, pick_bucket, hammer_nail) run in .venv-dexjoco, which has no
+# robosuite, so the controller lookup is RoboCasa only.
+BANK=
+case "$TASK" in
+  water_plant|pick_bucket|hammer_nail) ;;
+  *)
+    ROBOSUITE_CONTROLLERS=$(python -c 'import os, robosuite; print(os.path.join(os.path.dirname(robosuite.__file__), "controllers/config/robots"))' 2>/dev/null)
+    [ -d "$ROBOSUITE_CONTROLLERS" ] || { echo "cannot resolve robosuite controller configs (venv active?)" >&2; exit 2; }
+    ;;
+esac
 
 case "$TASK" in
   lamp)
@@ -52,8 +60,20 @@ case "$TASK" in
       --prompt "press the button on the coffee machine to serve coffee"
     )
     ;;
-  *) echo "unknown task '$TASK' (lamp|coffee|coffee_lat)" >&2; exit 2 ;;
+  water_plant|pick_bucket|hammer_nail)
+    # DexJoCo, Panda + Allegro (sft-dexjoco checkpoints). No banks: the env's own reset ranges
+    # (the dataset's, rand_obj) place the objects, and the prompt is the env's
+    # task_description. Collection env seeds are derived from --seed; each eval cell is one env
+    # seed, i.e. a fixed sequence of --eval_episodes placements. 3 cells x 5 episodes = 15 eval
+    # episodes, as for lamp and coffee.
+    TASK_ARGS=(
+      --env_type dexjoco --task "$TASK"
+      --collect_envs 1
+      --eval_seeds 0,1,2
+    )
+    ;;
+  *) echo "unknown task '$TASK' (lamp|coffee|coffee_lat|water_plant|pick_bucket|hammer_nail)" >&2; exit 2 ;;
 esac
 
 # The banks are built on Mila; rsync them over before the first run here.
-[ -f "$BANK" ] || { echo "no bank at $BANK -- rsync it from Mila" >&2; exit 2; }
+[ -z "$BANK" ] || [ -f "$BANK" ] || { echo "no bank at $BANK -- rsync it from Mila" >&2; exit 2; }
