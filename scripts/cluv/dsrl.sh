@@ -36,6 +36,10 @@ shift 3
 case "$TASK" in
     water_plant|pick_bucket|hammer_nail)
         export DSRL_VENV=.venv-dexjoco
+        # check_gl_backend.py probes through robosuite, which this venv lacks; DexJoCo renders with
+        # mujoco's own EGL context, checked below by rendering a one-body model.
+        export FORCE_MUJOCO_GL=${FORCE_MUJOCO_GL:-egl}
+        DEXJOCO_GL_CHECK=1
         if [ "${UV_OFFLINE:-0}" = 1 ]; then
             [ -f .venv-dexjoco/.built ] || { echo "no .venv-dexjoco: run scripts/cluv/dexjoco_venv.sh on a login node" >&2; exit 2; }
         else
@@ -55,6 +59,10 @@ echo "task=$TASK seed=$SEED policy=$POLICY"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 
 probe_gl || exit 1
+if [ -n "${DEXJOCO_GL_CHECK:-}" ]; then
+    python -c "import mujoco; m = mujoco.MjModel.from_xml_string('<mujoco><worldbody><geom size=\"0.1\"/></worldbody></mujoco>'); r = mujoco.Renderer(m, 16, 16); r.update_scene(mujoco.MjData(m)); r.render(); print('mujoco', mujoco.__version__, 'renders with MUJOCO_GL=' + __import__('os').environ['MUJOCO_GL'])" \
+        || { echo "mujoco cannot render with MUJOCO_GL=$MUJOCO_GL on this node" >&2; exit 1; }
+fi
 preflight
 
 # Expects $TASK and $BANKS; sets $TASK_ARGS. Shared with the DRAC launchers.
