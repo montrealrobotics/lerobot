@@ -596,10 +596,16 @@ project_dir = "$SCRATCH/repos/dexrobot"
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
 # rrg-gberseth is rejected here ("not a member", 2026-11-30).
 sbatch_args = { account = "def-gberseth" }
+# This branch lives in a Mila scratch worktree, so cluv cannot derive the path from $HOME; a
+# separate checkout also leaves the dexrobot-cluv one ($HOME/dexrobot) on its own branch.
+project_dir = "$SCRATCH/repos/dexrobot_dexjoco"
 
 [tool.cluv.clusters.narval]
 # rrg-gberseth is rejected here ("not a member", 2026-11-30).
 sbatch_args = { account = "def-gberseth" }
+# This branch lives in a Mila scratch worktree, so cluv cannot derive the path from $HOME; a
+# separate checkout also leaves the dexrobot-cluv one ($HOME/dexrobot) on its own branch.
+project_dir = "$SCRATCH/repos/dexrobot_dexjoco"
 
 [tool.cluv.clusters.trillium]
 sbatch_args = { account = "rrg-gberseth" }
