@@ -177,3 +177,16 @@ outputs/
 *.urdf
 *.xml
 *.part
+
+# Local experiment artifacts (cloutiec)
+diag/p0/history/
+results*/**/*.pt
+results*/**/*.npz
+results*/**/*.lock
+*.bak*
+*.orig
+
+# cluv results symlink
+/logs
+/.link_data.lock
+/.fixtures_from_dexrobot_data

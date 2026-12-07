@@ -480,45 +480,142 @@ ignore_errors = false
 # module = "lerobot.scripts.*"
 # ignore_errors = false
 
+# ---------------------------------------------------------------------------
+# dexrobot: everything the pi05 SFT + DSRL experiments need, installed by a plain `uv sync`
+# (which is what `cluv sync` runs on each cluster). robosuite and robocasa are git submodules
+# at the commits used on Mila; their declared dependencies are replaced below because both
+# pin versions that conflict with what the experiments actually run (robocasa asserts
+# mujoco==3.2.6 and wants numpy==2.2.5 at import, while its setup.py pins numpy==1.23.3;
+# robosuite asks for mujoco>=3.3.0 plus teleop-only packages that were never installed on Mila).
+[dependency-groups]
+dexrobot = [
+    "lerobot[pi,peft,training,dataset]",
+    "robosuite",
+    "robocasa",
+    # Pinned to the Mila venv the published runs used (~/scratch/envs/lerobot_robocasa, Nov 2026).
+    "numpy==2.2.5",
+    "mujoco==3.2.6",
+    "torch==2.10.0",
+    "transformers==5.3.0",
+    "accelerate==1.15.0",
+    "peft==0.20.0",
+    "safetensors==0.8.0",
+    "wandb==0.24.2",
+    "numba==0.67.0",
+    "tianshou==2.0.1",
+    "opencv-python==5.0.0.93",
+    "scipy==1.18.1",
+    "Pillow==12.3.0",
+    "huggingface-hub==1.31.0",
+]
+
+[tool.uv]
+default-groups = ["dexrobot"]
+# evdev (an optional pynput backend, only used by teleop scripts) is built from source and needs
+# kernel headers that DRAC nodes lack. Nothing in training or DSRL imports pynput.
+override-dependencies = ["evdev; sys_platform == 'never'"]
+# LIBERO (and therefore `all`) pins robosuite==1.4.0; the experiments use the robosuite fork above.
+conflicts = [
+    [{ group = "dexrobot" }, { extra = "libero" }],
+    [{ group = "dexrobot" }, { extra = "all" }],
+    [{ group = "dexrobot" }, { extra = "reachy2" }],
+]
+
+[tool.uv.sources]
+robosuite = { path = "third_party/robosuite", editable = true }
+robocasa = { path = "third_party/robocasa", editable = true }
+
+[[tool.uv.dependency-metadata]]
+name = "robosuite"
+version = "1.5.2"
+requires-dist = ["numpy>=1.13.3", "numba>=0.49.1", "scipy>=1.2.3", "mujoco==3.2.6", "Pillow", "opencv-python", "pynput", "termcolor", "tqdm"]
+
+[[tool.uv.dependency-metadata]]
+name = "robocasa"
+version = "0.2.0"
+requires-dist = ["numpy==2.2.5", "numba", "scipy>=1.2.3", "mujoco==3.2.6", "pygame", "Pillow", "opencv-python", "pyyaml", "pynput", "tqdm", "termcolor", "imageio", "imageio-ffmpeg", "h5py", "lxml", "hidapi", "tianshou"]
+
 [tool.cluv]
-job_script_path = "cluv_dexjoco_train.sh"
-results_path = "$SCRATCH/cluv/lerobot-dexjoco"
-project_dir = "$SCRATCH/repos/lerobot-dexjoco"
+# All variables below can be overridden per cluster (except data_source).
+
+# Job script to use by default when one isn't passed to the `submit` command, on all clusters.
+# Can also be overridden per job submission.
+job_script_path = "scripts/job.sh"
+
+# Where to store job results by default.
+results_path = "$SCRATCH/logs/dexrobot"
+
+# On clusters, Cluv creates a symlink (a shortcut) in your project folder to the results_path dir.
+# This makes it easier to keep your project in $HOME and to see the results which are on $SCRATCH.
+results_symlink = "logs"
+
+## The path where the project should be replicated on remote clusters.
+# project_dir = "$HOME/<project_name>"
+
+## Where to read the data from when synchronizing data to all clusters.
+# HF cache (pi05_base, PaliGemma tokenizer, datasets), placement banks, robocasa assets and
+# SFT checkpoints for DSRL; see scripts/cluv/common.sh. Pushed with `cluv sync --sync-datasets`.
+# cluv only re-pushes when the top directory's mtime changes: `touch` it after adding files.
+data_source = "mila:/network/scratch/c/cloutiec/dexrobot_data"
+
+## Where the dataset should be replicated on all clusters.
+datasets_path = "$SCRATCH/dexrobot_data"
 
 [tool.cluv.env]
-# Compute nodes without internet by default; the clusters below that have it say so. The jobs read pi05_base and the
-# tokenizer from $SCRATCH/dexjoco-data/hf, so the Hub stays offline everywhere.
+# Environment variables applied when using Slurm commands on all clusters.
+# Assume that compute nodes don't have internet access by default. Override below when they do.
 UV_OFFLINE = "1"
-UV_CACHE_DIR = "$SCRATCH/uv_cache"
-HF_HUB_OFFLINE = "1"
 WANDB_MODE = "offline"
-WANDB_ENTITY = "akuramshin-universit-de-montr-al"
 
 [tool.cluv.local]
+# Settings (environment variables) applied when using cluv on a local machine (not on a Slurm cluster).
+# Fake "$SCRATCH" directory to use when not on a Slurm cluster.
+# This makes the examples runnable either from a laptop or from a Slurm cluster.
 env = { SCRATCH = "$HOME/scratch" }
 
 [tool.cluv.sbatch_args]
+# sbatch flags applied on all clusters. CLI-supplied flags take precedence.
 requeue = true
 
-# Full fine-tuning peaks at ~54 GB, so only 80 GB GPUs are raced.
+###  --------------   Clusters Config   --------------  ###
+
 [tool.cluv.clusters.mila]
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
-sbatch_args = [{ partition = "long", gres = "gpu:a100l:1" }]
+
+# DRAC. rorqual is left out until /home/cloutcha exists there (DRAC support ticket, Nov 2026).
+# def-gberseth is also available; a list of sbatch_args submits one job per account and keeps
+# whichever starts first.
+[tool.cluv.clusters.fir]
+env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
+sbatch_args = { account = "rrg-gberseth" }
+# fir's /home is slow and failed git clone with EINTR (Nov 2026). Scratch purges files unused for
+# 60 days; `cluv sync fir` restores the checkout and venv.
+project_dir = "$SCRATCH/repos/dexrobot"
 
 [tool.cluv.clusters.nibi]
-env = { UV_OFFLINE = "0", WANDB_MODE = "online", C_INCLUDE_PATH = "$SCRATCH/evdev_inc" }
-sbatch_args = [
-    { account = "def-kdarvish", gpus-per-node = "h100:1" },
-    { account = "rrg-bengioy-ad", gpus-per-node = "h100:1" },
-    { account = "def-gberseth", gpus-per-node = "h100:1" },
-]
+env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
+sbatch_args = { account = "rrg-gberseth" }
 
-[tool.cluv.clusters.rorqual]
-env = { C_INCLUDE_PATH = "$SCRATCH/evdev_inc" }
-sbatch_args = [
-    { account = "rrg-bengioy-ad", gpus-per-node = "h100:1" },
-    { account = "rrg-gberseth", gpus-per-node = "h100:1" },
-    { account = "def-gberseth", gpus-per-node = "h100:1" },
-    { account = "def-kdarvish", gpus-per-node = "h100:1" },
-]
-# Not yet: fir's /home filesystem fails reads and writes (2026-11-16), which breaks uv's Python installs there.
+[tool.cluv.clusters.narval]
+sbatch_args = { account = "rrg-gberseth" }
+
+[tool.cluv.clusters.trillium]
+sbatch_args = { account = "rrg-gberseth" }
+# $HOME isn't mounted on Trillium compute nodes.
+project_dir = "$SCRATCH/repos/dexrobot"
+
+[tool.cluv.clusters.trillium-gpu]
+sbatch_args = { account = "rrg-gberseth" }
+project_dir = "$SCRATCH/repos/dexrobot"
+
+# PAICE.
+[tool.cluv.clusters.tamia]
+sbatch_args = { account = "aip-gberseth" }
+
+[tool.cluv.clusters.killarney]
+sbatch_args = { account = "aip-gberseth" }
+# Killarney refuses jobs submitted from directories under /home.
+project_dir = "$SCRATCH/repos/dexrobot"
+
+[tool.cluv.clusters.vulcan]
+sbatch_args = { account = "aip-gberseth" }
