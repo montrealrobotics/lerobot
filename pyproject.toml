@@ -583,8 +583,15 @@ requeue = true
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
 # This branch's checkout on Mila is the scratch worktree itself (not under $HOME).
 project_dir = "$SCRATCH/dexrobot/lerobot_dexjoco"
-# long: no per-user GPU cap; set here so `cluv submit first` can pass cluster-neutral flags.
-sbatch_args = { partition = "long" }
+# One entry per GPU type the DSRL jobs can use; `cluv submit first` submits each and keeps the
+# first to start. Needs >=40 GB and bf16 (no rtx8000), CUDA (no mi300a), and full GPUs for EGL
+# (no MIG). A `--gpus` on the command line overrides these.
+sbatch_args = [
+    { partition = "long", gpus = "l40s:1" },
+    { partition = "long", gpus = "a100l:1" },
+    { partition = "long", gpus = "a6000:1" },
+    { partition = "long", gpus = "a100:1" },  # 40 GB; the jobs peak at 31 GB
+]
 
 # DRAC. rorqual is left out until /home/cloutcha exists there (DRAC support ticket, Nov 2026).
 # def-gberseth is also available; a list of sbatch_args submits one job per account and keeps
@@ -599,14 +606,14 @@ project_dir = "$SCRATCH/repos/dexrobot"
 [tool.cluv.clusters.nibi]
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
 # rrg-gberseth is rejected here ("not a member", 2026-11-30).
-sbatch_args = { account = "def-gberseth" }
+sbatch_args = { account = "def-gberseth", gpus = "h100:1" }  # not mi300a (AMD) or the H100 MIG slices
 # This branch lives in a Mila scratch worktree, so cluv cannot derive the path from $HOME; a
 # separate checkout also leaves the dexrobot-cluv one ($HOME/dexrobot) on its own branch.
 project_dir = "$SCRATCH/repos/dexrobot_dexjoco"
 
 [tool.cluv.clusters.narval]
 # rrg-gberseth is rejected here ("not a member", 2026-11-30).
-sbatch_args = { account = "def-gberseth" }
+sbatch_args = { account = "def-gberseth", gpus = "a100:1" }
 # This branch lives in a Mila scratch worktree, so cluv cannot derive the path from $HOME; a
 # separate checkout also leaves the dexrobot-cluv one ($HOME/dexrobot) on its own branch.
 project_dir = "$SCRATCH/repos/dexrobot_dexjoco"
