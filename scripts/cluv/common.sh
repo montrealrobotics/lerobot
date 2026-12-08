@@ -29,7 +29,8 @@ export DEXROBOT_DATA=${DEXROBOT_DATA:-$SCRATCH/dexrobot_data}
 # shellcheck disable=SC1091
 source "${DSRL_VENV:-.venv}/bin/activate"
 
-bash scripts/cluv/link_data.sh
+# DexJoCo jobs never touch robocasa, and a checkout may not have its submodule (the Mila worktree).
+[ -n "${DSRL_VENV:-}" ] || bash scripts/cluv/link_data.sh
 
 # Everything the jobs read from the Hub is in $DEXROBOT_DATA/hf, so stay offline even on clusters
 # with internet: no token needed (PaliGemma is gated), and no silent re-download of a newer
