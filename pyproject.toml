@@ -583,6 +583,8 @@ requeue = true
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
 # This branch's checkout on Mila is the scratch worktree itself (not under $HOME).
 project_dir = "$SCRATCH/dexrobot/lerobot_dexjoco"
+# long: no per-user GPU cap; set here so `cluv submit first` can pass cluster-neutral flags.
+sbatch_args = { partition = "long" }
 
 # DRAC. rorqual is left out until /home/cloutcha exists there (DRAC support ticket, Nov 2026).
 # def-gberseth is also available; a list of sbatch_args submits one job per account and keeps
