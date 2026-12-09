@@ -1251,7 +1251,7 @@ def main():
         "--init_actor_from",
         type=str,
         default=None,
-        help="Saved noise-actor dir (step_*/ or final/) to initialise the actor from; critics, temperature, "
+        help="Saved noise-actor dir (step_*/ or final/; relative paths not found here resolve under $DEXROBOT_DATA) to initialise the actor from; critics, temperature, "
         "optimizers and replay buffer start fresh. Ignored when resuming.",
     )
     parser.add_argument(
@@ -1401,6 +1401,15 @@ def main():
                 setattr(args, name, value)
     elif args.reset_range_scale != 1.0:
         raise ValueError("--reset_range_scale is DexJoCo only")
+    if args.init_actor_from:
+        # A relative path that isn't here resolves under $DEXROBOT_DATA, which `cluv sync
+        # --sync-datasets` pushes to every cluster (run outputs stay on the cluster that made them).
+        p = args.init_actor_from
+        if not os.path.isabs(p) and not os.path.exists(p):
+            p = os.path.join(os.environ.get("DEXROBOT_DATA", ""), p)
+        if not os.path.exists(os.path.join(p, "model.safetensors")):
+            raise FileNotFoundError(f"--init_actor_from: no saved actor at {p}")
+        args.init_actor_from = p
     extra_eval_tasks = _parse_extra_eval_tasks(args.extra_eval_tasks)
     if extra_eval_tasks and not dexjoco:
         raise ValueError("--extra_eval_tasks is DexJoCo only")
