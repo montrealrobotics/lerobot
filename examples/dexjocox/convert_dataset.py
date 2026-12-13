@@ -98,8 +98,11 @@ def main() -> None:
     pd.DataFrame(episodes).to_parquet(args.out / "meta/episodes/chunk-000/file-000.parquet", index=False)
     pd.DataFrame({"task_index": range(len(task_names))}, index=pd.Index(task_names, name="task")).to_parquet(
         args.out / "meta/tasks.parquet")
-    # Camera entries stay empty: training fills them with ImageNet stats, and VISUAL normalization is identity.
-    all_stats = {k: stats(np.concatenate(v)) for k, v in data.items()} | {cam: {} for cam in CAMERAS}
+    # Placeholder camera stats in [0, 1]: training overwrites mean/std with ImageNet's, and VISUAL normalization is
+    # identity. They must be non-empty, since lerobot's stats loader drops empty dicts.
+    image = {"min": [[[0.0]]] * 3, "max": [[[1.0]]] * 3, "mean": [[[0.485]], [[0.456]], [[0.406]]],
+             "std": [[[0.229]], [[0.224]], [[0.225]]], "count": [len(np.concatenate(data["action"]))]}
+    all_stats = {k: stats(np.concatenate(v)) for k, v in data.items()} | {cam: image for cam in CAMERAS}
     (args.out / "meta/stats.json").write_text(json.dumps(all_stats))
     features = {k: v for k, v in info["features"].items() if k not in ("observation.state_mask", "action.valid_mask")}
     for key in data:
