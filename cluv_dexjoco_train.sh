@@ -12,6 +12,7 @@ set -euo pipefail
 ARM=$1 TASK=$2 NAME=$3
 shift 3
 source dexjoco_env.sh
+case $TASK in dexjocox_*) source dexjocox_env.sh ;; esac
 
 RUN=$SCRATCH/dexjoco-runs/$NAME
 run_dir=(--output-dir "$RUN")

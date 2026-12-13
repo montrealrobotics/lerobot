@@ -500,13 +500,22 @@ env = { SCRATCH = "$HOME/scratch" }
 [tool.cluv.sbatch_args]
 requeue = true
 
-# Full fine-tuning peaks at ~54 GB, so only 80 GB GPUs are raced.
+# Full fine-tuning peaks at ~54 GB and needs an 80 GB GPU; the expert-only arm fits Mila's 48 GB L40S.
 [tool.cluv.clusters.mila]
 env = { UV_OFFLINE = "0", WANDB_MODE = "online" }
-sbatch_args = [{ partition = "long", gres = "gpu:a100l:1" }]
+sbatch_args = [{ partition = "long", gres = "gpu:l40s:1" }]
 
 [tool.cluv.clusters.nibi]
 env = { UV_OFFLINE = "0", WANDB_MODE = "online", C_INCLUDE_PATH = "$SCRATCH/evdev_inc" }
+sbatch_args = [
+    { account = "def-kdarvish", gpus-per-node = "h100:1" },
+    { account = "rrg-bengioy-ad", gpus-per-node = "h100:1" },
+    { account = "def-gberseth", gpus-per-node = "h100:1" },
+]
+
+[tool.cluv.clusters.fir]
+# Fir's home quota is full, so uv keeps its Pythons on scratch.
+env = { UV_OFFLINE = "0", WANDB_MODE = "online", C_INCLUDE_PATH = "$SCRATCH/evdev_inc_sys", UV_PYTHON_INSTALL_DIR = "$SCRATCH/uv_python" }
 sbatch_args = [
     { account = "def-kdarvish", gpus-per-node = "h100:1" },
     { account = "rrg-bengioy-ad", gpus-per-node = "h100:1" },
@@ -521,4 +530,3 @@ sbatch_args = [
     { account = "def-gberseth", gpus-per-node = "h100:1" },
     { account = "def-kdarvish", gpus-per-node = "h100:1" },
 ]
-# Not yet: fir's /home filesystem fails reads and writes (2026-11-16), which breaks uv's Python installs there.

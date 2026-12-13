@@ -178,6 +178,11 @@ DEXJOCO_DATASETS_ROOT = Path(
     os.environ.get("LEROBOT_DEXJOCO_DATASETS", "/network/scratch/a/artur.kuramshin/dexjoco/datasets")
 )
 
+# Training v1 views merged per hand by examples/dexjocox/convert_dataset.py.
+DEXJOCOX_DATASETS_ROOT = Path(
+    os.environ.get("LEROBOT_DEXJOCOX_DATASETS", "/network/scratch/a/artur.kuramshin/dexjoco-x-data/lerobot")
+)
+
 # The two lamp placements in-loop eval runs, one per eval sub-env, both in kitchen seed 1 (L4S8):
 #   s1_reference -- the scene's own placement, i.e. what every fixed-placement lightbulb run so
 #                   far has trained and evaluated on, so the numbers stay comparable.
@@ -319,6 +324,8 @@ class TaskSpec:
     robot: str
     robocasa_task: str | None = None
     dexjoco_task: str | None = None
+    # DexJoCo-X: the hand whose three single-arm tasks share one dataset and one run.
+    dexjocox_hand: str | None = None
     dataset_root: str | None = None
     wrist_image_key: str = WRIST_IMAGE_KEY
     external_image_key: str = EXTERNAL_IMAGE_KEY
@@ -339,10 +346,15 @@ class TaskSpec:
     eval_scene_seeds: tuple[int, ...] | None = None
     eval_placement_bank: str | None = None
     eval_placement_ids: tuple[str, ...] | None = None
+    # Labels already normalized by the dataset (DexJoCo-X Training v1); the policy must not normalize again.
+    pre_normalized: bool = False
+    n_action_steps: int = 16
+    # In-loop eval episodes, split over the eval sub-envs; per task for a multi-task env.
+    eval_episodes: int = 20
 
     def __post_init__(self) -> None:
-        if (self.robocasa_task is None) == (self.dexjoco_task is None):
-            raise ValueError(f"Task '{self.name}' must set exactly one of robocasa_task / dexjoco_task.")
+        if sum(x is not None for x in (self.robocasa_task, self.dexjoco_task, self.dexjocox_hand)) != 1:
+            raise ValueError(f"Task '{self.name}' must set exactly one of robocasa_task / dexjoco_task / dexjocox_hand.")
 
     @property
     def eval_batch_size(self) -> int:
@@ -364,6 +376,23 @@ def _dexjoco_task(task: str) -> TaskSpec:
             "observation.images.ego_left",
             "observation.images.ego_right",
         ),
+    )
+
+
+def _dexjocox_task(hand: str) -> TaskSpec:
+    return TaskSpec(
+        name=f"dexjocox_{hand}",
+        dataset=f"dexjocox/{hand}_single_arm",
+        robot=hand,
+        dexjocox_hand=hand,
+        dataset_root=str(DEXJOCOX_DATASETS_ROOT / f"{hand}_single_arm"),
+        wrist_image_key="observation.images.wrist_right",
+        external_image_key="observation.images.front",
+        random_external_image_keys=(),
+        pre_normalized=True,
+        # The benchmark protocol executes 8 steps of each chunk before re-inferring.
+        n_action_steps=8,
+        eval_episodes=2,
     )
 
 
@@ -400,6 +429,7 @@ TASKS: dict[str, TaskSpec] = {
     "water_plant": _dexjoco_task("water_plant"),
     "pick_bucket": _dexjoco_task("pick_bucket"),
     "hammer_nail": _dexjoco_task("hammer_nail"),
+    "dexjocox_allegro": _dexjocox_task("allegro"),
 }
 
 # ----------------------------------------------------------------------------
@@ -676,7 +706,18 @@ def make_visual_feature(metadata: LeRobotDatasetMetadata, key: str) -> PolicyFea
     return PolicyFeature(type=FeatureType.VISUAL, shape=chw_shape)
 
 
-def make_eval_env(task_spec: TaskSpec, metadata: LeRobotDatasetMetadata) -> EnvConfig:
+def make_eval_env(task_spec: TaskSpec, metadata: LeRobotDatasetMetadata, seed: int) -> EnvConfig:
+    if task_spec.dexjocox_hand is not None:
+        from lerobot.envs.dexjocox import DexJoCoXEnvConfig
+
+        # lerobot seeds eval episode k with seed + k; seed_base maps that onto the k-th test scene.
+        return DexJoCoXEnvConfig(
+            hand=task_spec.dexjocox_hand,
+            dims=metadata.features["action"]["shape"][0],
+            fps=metadata.fps,
+            seed_base=seed,
+        )
+
     if task_spec.dexjoco_task is not None:
         from dexjoco.configs import DexJoCoEnvConfig
 
@@ -726,6 +767,14 @@ def holdout_episodes(num_episodes: int, frac: float) -> list[int]:
     return sorted(np.random.default_rng(0).choice(num_episodes, n, replace=False).tolist())
 
 
+def holdout_episodes_per_task(metadata: LeRobotDatasetMetadata, frac: float) -> list[int]:
+    """holdout_episodes applied within each task's episodes; the same split as before on a one-task dataset."""
+    by_task: dict[tuple[str, ...], list[int]] = {}
+    for ep, tasks in enumerate(metadata.episodes["tasks"]):
+        by_task.setdefault(tuple(tasks), []).append(ep)
+    return sorted(eps[i] for eps in by_task.values() for i in holdout_episodes(len(eps), frac))
+
+
 def make_config(
     experiment: str,
     task: str,
@@ -745,8 +794,8 @@ def make_config(
     metadata = LeRobotDatasetMetadata(task_spec.dataset, root=task_spec.dataset_root)
     state_dim = metadata.features["observation.state"]["shape"][0]
     action_dim = metadata.features["action"]["shape"][0]
-    env = make_eval_env(task_spec, metadata)
-    heldout = holdout_episodes(metadata.total_episodes, holdout_frac)
+    env = make_eval_env(task_spec, metadata, seed)
+    heldout = holdout_episodes_per_task(metadata, holdout_frac)
     train_episodes = None
     if heldout:
         train_episodes = sorted(set(range(metadata.total_episodes)) - set(heldout))
@@ -792,7 +841,7 @@ def make_config(
             train_expert_only=spec.train_expert_only,
             freeze_llm=spec.freeze_llm,
             chunk_size=32,
-            n_action_steps=16,
+            n_action_steps=task_spec.n_action_steps,
             max_state_dim=max(32, state_dim),
             max_action_dim=max(32, action_dim),
             input_features={
@@ -811,8 +860,8 @@ def make_config(
             state_dropout_p=state_dropout_p,
             normalization_mapping={
                 "VISUAL": NormalizationMode.IDENTITY,
-                "STATE": NormalizationMode.QUANTILES,
-                "ACTION": NormalizationMode.QUANTILES,
+                "STATE": NormalizationMode.IDENTITY if task_spec.pre_normalized else NormalizationMode.QUANTILES,
+                "ACTION": NormalizationMode.IDENTITY if task_spec.pre_normalized else NormalizationMode.QUANTILES,
             },
             # Preset path (arms 1-2). Mirrored into NamedAdamWConfig below so
             # the two optimizer paths share one set of hyperparameters.
@@ -864,7 +913,7 @@ def make_config(
         tolerance_s=1e-3,
         # batch_size is the number of eval sub-envs, i.e. one per start condition in the task
         # spec; n_episodes is split over them (20 episodes = 10 per lamp placement).
-        eval=EvalConfig(n_episodes=20, n_videos=5, batch_size=task_spec.eval_batch_size),
+        eval=EvalConfig(n_episodes=task_spec.eval_episodes, n_videos=5, batch_size=task_spec.eval_batch_size),
         batch_size=BATCH_SIZE,
         num_workers=4,
         prefetch_factor=4,

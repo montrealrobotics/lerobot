@@ -17,18 +17,18 @@ export UV_PYTHON=3.13    # what the Mila runs used; elsewhere uv would download 
 # Jobs starting together race on the shared uv cache (a file one job is still unpacking is
 # missing for the other), so retry after a random delay into a fresh venv: a failed sync can
 # leave packages without metadata that the next sync does not repair.
-for attempt in 1 2 3; do
+for attempt in 1 2 3 4 5; do
     ~/.local/bin/uv sync --frozen --quiet --extra pi --extra peft --extra training --extra dataset \
-        && "$UV_PROJECT_ENVIRONMENT/bin/python" -c "import importlib.metadata as m; [m.version(p) for p in ('torch', 'accelerate', 'transformers', 'lerobot')]" \
+        && ~/.local/bin/uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
+            mujoco==3.4.0 "dm-robotics-transformations>=0.10.0" "tyro>=1.0.16" \
+        && ~/.local/bin/uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps -e "$DEXJOCO" \
+        && "$UV_PROJECT_ENVIRONMENT/bin/python" -c "import importlib.metadata as m; [m.version(p) for p in ('torch', 'accelerate', 'transformers', 'lerobot', 'mujoco', 'PyOpenGL', 'lerobot-env-dexjoco')]" \
         && break
-    [ "$attempt" = 3 ] && { echo "uv sync failed 3 times" >&2; exit 1; }
+    [ "$attempt" = 5 ] && { echo "venv build failed 5 times" >&2; exit 1; }
     rm -rf "$UV_PROJECT_ENVIRONMENT"
-    sleep $((30 + RANDOM % 60))
+    sleep $((30 + RANDOM % 90))
 done
-~/.local/bin/uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
-    mujoco==3.4.0 "dm-robotics-transformations>=0.10.0" "tyro>=1.0.16"
-# --no-deps: the plugin pins lerobot==0.6.1, which would replace this fork.
-~/.local/bin/uv pip install --quiet --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps -e "$DEXJOCO"
+# The dexjoco install is --no-deps: its plugin pins lerobot==0.6.1, which would replace this fork.
 source "$UV_PROJECT_ENVIRONMENT/bin/activate"
 
 export MUJOCO_GL=egl
