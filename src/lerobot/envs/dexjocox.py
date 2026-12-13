@@ -47,6 +47,7 @@ class DexJoCoXEnv(gym.Env):
         self.task_description = f"Embodiment: {cfg.hand}. {info['instruction']}"
         self._max_episode_steps = None
         self._obs = None
+        self._done = False
 
     def _call(self, cmd, arg=None):
         send(self.proc.stdin, (cmd, arg))
@@ -66,10 +67,15 @@ class DexJoCoXEnv(gym.Env):
             return self._obs, {"is_success": False}
         index = (0 if seed is None else seed - self.cfg.seed_base) % len(self.scene_seeds)
         raw, self._max_episode_steps = self._call("reset", self.scene_seeds[index])
+        self._done = False
         return self._format(raw), {"is_success": False, "scene_seed": self.scene_seeds[index]}
 
     def step(self, action):
+        # A parked sub-env is still stepped while the others play on, but the simulator refuses steps once it ends.
+        if self._done:
+            return self._obs, 0.0, True, False, {"is_success": False}
         raw, success, terminated, truncated = self._call("step", np.asarray(action, np.float32))
+        self._done = bool(success or terminated or truncated)
         return self._format(raw), float(success), bool(success or terminated), bool(truncated), {"is_success": success}
 
     def render(self):
