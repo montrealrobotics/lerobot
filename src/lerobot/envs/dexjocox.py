@@ -44,7 +44,7 @@ class DexJoCoXEnv(gym.Env):
              "--hand", cfg.hand, "--dims", str(cfg.dims)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ | {"MUJOCO_GL": "egl"})
         info = self._call("info")
-        self.scene_seeds = json.loads(cfg.scene_seeds)[task] if cfg.scene_seeds else info["test_scene_seeds"]
+        self.scene_seeds = json.loads(Path(cfg.scene_seed_file).read_text())[task] if cfg.scene_seed_file else info["test_scene_seeds"]
         self.task_description = f"Embodiment: {cfg.hand}. {info['instruction']}"
         self._max_episode_steps = None
         self._obs = None
@@ -99,8 +99,8 @@ class DexJoCoXEnvConfig(EnvConfig):
     dims: int = 22
     fps: int = 20
     seed_base: int = 0
-    # JSON {task: [scene seeds]} replacing the benchmark's test scenes, e.g. held-out demos' source seeds.
-    scene_seeds: str = ""
+    # JSON file {task: [scene seeds]} replacing the benchmark's test scenes, e.g. held-out demos' source seeds.
+    scene_seed_file: str = ""
 
     def __post_init__(self) -> None:
         self.features = {
