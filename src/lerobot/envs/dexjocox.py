@@ -8,6 +8,7 @@ logs per-task success. Episode k of sub-env i in a batch reset with seed s plays
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from dataclasses import dataclass
@@ -43,7 +44,7 @@ class DexJoCoXEnv(gym.Env):
              "--hand", cfg.hand, "--dims", str(cfg.dims)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=os.environ | {"MUJOCO_GL": "egl"})
         info = self._call("info")
-        self.scene_seeds = info["test_scene_seeds"]
+        self.scene_seeds = json.loads(cfg.scene_seeds)[task] if cfg.scene_seeds else info["test_scene_seeds"]
         self.task_description = f"Embodiment: {cfg.hand}. {info['instruction']}"
         self._max_episode_steps = None
         self._obs = None
@@ -98,6 +99,8 @@ class DexJoCoXEnvConfig(EnvConfig):
     dims: int = 22
     fps: int = 20
     seed_base: int = 0
+    # JSON {task: [scene seeds]} replacing the benchmark's test scenes, e.g. held-out demos' source seeds.
+    scene_seeds: str = ""
 
     def __post_init__(self) -> None:
         self.features = {
